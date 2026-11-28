@@ -1,11 +1,14 @@
 import json
 import os
+import struct
 import sys
 import sysconfig
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from fractions import Fraction
+from io import BytesIO
+from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
 from tkinter import filedialog, messagebox, ttk
 
@@ -16,7 +19,7 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("q_bounce_config.json")
 CONFIG_PATH = (
     Path(sys.executable).with_name(DEFAULT_CONFIG_PATH.name)
     if getattr(sys, "frozen", False)
-    else DEFAULT_CONFIG_PATH
+    else DEFAULT_CONFIG_PATH.with_name("q_bounce_config.local.json")
 )
 TRANSPARENT = 255
 MIN_FRAME_MS = 20
@@ -86,6 +89,144 @@ def parse_settings(values):
     if parsed["ease_start_percent"] + parsed["ease_end_percent"] > 100:
         raise ValueError("起步和到位的缓冲距离相加最多为 100%。")
     return Settings(**parsed)
+
+
+# This order, baseline and step size are part of the share-code format.
+CODE_FIELDS = tuple(asdict(Settings(300, 49, 2, 60, 90, 160, 170, 10, 14, 3)).items())
+CODE_STEPS = tuple(map(Fraction, ("1", "0.5", "0.05", "10", "10", "10", "10", "1", "1", "1")))
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def varint(number):
+    result = bytearray()
+    while number >= 128:
+        result.append(number % 128 + 128)
+        number >>= 7
+    result.append(number)
+    return result
+
+
+def read_varint(data):
+    value = 0
+    for shift in range(0, 35, 7):
+        byte = next(data)
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value
+    raise ValueError
+
+
+def signed_code(delta):
+    return 2 * abs(int(delta)) - int(delta < 0)
+
+
+def signed_value(code):
+    return -(code // 2 + 1) if code % 2 else code // 2
+
+
+def base36(number):
+    digits = []
+    while number:
+        number, digit = divmod(number, 36)
+        digits.append(ALPHABET[digit])
+    return "".join(reversed(digits)) or "0"
+
+
+def encode_settings(settings):
+    payload = bytearray([1])
+    single_step = 0
+    changes = 0
+    small = [0] * len(CODE_FIELDS)
+    for i, (key, baseline) in enumerate(CODE_FIELDS):
+        value = getattr(settings, key)
+        delta = Fraction(str(value)) - baseline
+        if not delta:
+            continue
+        changes += 1
+        steps = delta / CODE_STEPS[i]
+        small[i] = signed_code(steps) if steps.denominator == 1 else 5
+        if steps.denominator == 1:
+            payload.extend(varint(i + (signed_code(steps) << 4)))
+            if abs(steps) == 1:
+                single_step = 1 + 2 * i + int(steps > 0)
+        else:
+            payload.append(i)
+            milli = delta * 1000
+            if milli.denominator == 1:
+                payload.extend(varint(signed_code(milli)))
+            else:
+                payload.append(0)
+                payload.extend(struct.pack(">d", value))
+    if not changes or (changes == 1 and single_step):
+        return ALPHABET[single_step]
+    sparse = base36(int.from_bytes(payload, "big"))
+    if max(small) > 4:
+        return sparse
+    # Reserve a leading zero for combinations within two steps on every dial.
+    radix = 3 if max(small) < 3 else 5
+    rank = sum(digit * radix ** i for i, digit in enumerate(small))
+    if radix == 5:
+        rank += 3 ** len(small)
+    return min((sparse, "0" + base36(rank)), key=len)
+
+
+def decode_settings(text):
+    code = text.strip().lower()
+    values = dict(CODE_FIELDS)
+    try:
+        if not 1 <= len(code) <= 128 or any(c not in ALPHABET for c in code):
+            raise ValueError
+        number = int(code, 36)
+        if len(code) > 1 and code[0] == "0":
+            limit = 3 ** len(CODE_FIELDS)
+            radix = 3 if number < limit else 5
+            if radix == 5:
+                number -= limit
+            for i, (key, baseline) in enumerate(CODE_FIELDS):
+                number, digit = divmod(number, radix)
+                values[key] = baseline + signed_value(digit) * CODE_STEPS[i]
+        elif 0 < number <= 20:
+            i = (number - 1) // 2
+            key, baseline = CODE_FIELDS[i]
+            values[key] = baseline + CODE_STEPS[i] * (1 if number % 2 == 0 else -1)
+        elif number:
+            data = iter(number.to_bytes((number.bit_length() + 7) // 8, "big"))
+            if next(data) != 1:
+                raise ValueError
+            while True:
+                first = next(data, None)
+                if first is None:
+                    break
+                header = first if first < 128 else (first & 127) + (read_varint(data) << 7)
+                i, steps = header % 16, header >> 4
+                key, baseline = CODE_FIELDS[i]
+                if steps:
+                    values[key] = baseline + signed_value(steps) * CODE_STEPS[i]
+                else:
+                    milli = read_varint(data)
+                    if milli:
+                        values[key] = baseline + Fraction(signed_value(milli), 1000)
+                    else:
+                        values[key] = struct.unpack(">d", bytes([next(data) for _ in range(8)]))[0]
+        settings = parse_settings(values)
+        if encode_settings(settings) == code:
+            return settings
+    except (ValueError, IndexError, StopIteration):
+        pass
+    raise ValueError("参数码无效，请完整粘贴导出的字母和数字。")
+
+
+def downloads_folder():
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+                path, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+                return Path(os.path.expandvars(path))
+        except OSError:
+            pass
+    return Path.home() / "Downloads"
 
 
 def load_settings(path=None):
@@ -231,13 +372,64 @@ def create_window():
     return root, DND_FILES, ""
 
 
+@dataclass
+class ImageTab:
+    path: Path
+    data: bytes
+    values: dict
+    filename: str
+    include_code: bool = True
+    suffix: str = ""
+
+    def output(self, name, include_code, settings):
+        suffix = "_Q_" + encode_settings(settings) if include_code else ""
+        name = name.strip()
+        stem = name[:-4] if name.lower().endswith(".gif") else name
+        stem = stem.removesuffix(self.suffix) or self.path.stem
+        return stem + suffix + ".gif", suffix
+
+
+def settings_text(settings):
+    return {key: str(int(value)) if int(value) == value else str(value)
+            for key, value in asdict(settings).items()}
+
+
+def export_batch(jobs, directory):
+    errors = []
+    for tab_name, data, settings, filename in jobs:
+        destination = directory / filename
+        stem = destination.stem
+        try:
+            # Reserve each name exclusively, including against other running instances.
+            index = 1
+            while True:
+                try:
+                    destination.touch(exist_ok=False)
+                    break
+                except FileExistsError:
+                    index += 1
+                    destination = directory / f"{stem} ({index}).gif"
+            try:
+                export_gif(load_image(BytesIO(data)), settings, destination)
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+        except Exception as error:
+            errors.append(f"{tab_name}：{error}")
+    return len(jobs) - len(errors), errors
+
+
 class BounceApp:
     def __init__(self, root, settings, drop_format=None, drop_status=""):
         self.root = root
         root.title("Q 弹 GIF 制作器")
         root.geometry("880x740")
-        root.minsize(720, 675)
-        self.source = self.source_path = None
+        root.minsize(780, 700)
+        self.defaults = settings
+        self.tabs = []
+        self.active = None
+        self.loading = False
+        self.source = None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.export_future = None
         self.refresh_job = self.animation_job = None
@@ -256,13 +448,26 @@ class BounceApp:
         outer = ttk.Frame(root, padding=20)
         outer.pack(expand=True, fill="both")
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(1, weight=1)
+        outer.rowconfigure(2, weight=1)
         ttk.Label(outer, text="Q 弹 GIF 制作器", style="Title.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 14)
         )
 
+        tabs_row = ttk.Frame(outer)
+        tabs_row.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.tab_canvas = tk.Canvas(tabs_row, height=1, highlightthickness=0)
+        self.tab_canvas.pack(fill="x")
+        self.tab_bar = ttk.Frame(self.tab_canvas)
+        self.tab_canvas.create_window(0, 0, anchor="nw", window=self.tab_bar)
+        self.tab_scroll = ttk.Scrollbar(tabs_row, orient="horizontal", command=self.tab_canvas.xview)
+        self.tab_scroll.pack(fill="x")
+        self.tab_canvas.configure(xscrollcommand=self.tab_scroll.set)
+        self.tab_bar.bind("<Configure>", lambda e: self.tab_canvas.configure(
+            height=e.height, scrollregion=self.tab_canvas.bbox("all")))
+        self.tab_selection = tk.IntVar(value=-1)
+
         left = ttk.Frame(outer)
-        left.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        left.grid(row=2, column=0, sticky="nsew", padx=(0, 16))
         left.columnconfigure(0, weight=1)
         left.rowconfigure(1, weight=1)
         pick_row = ttk.Frame(left)
@@ -282,34 +487,50 @@ class BounceApp:
         self.output_entry.pack(side="left", fill="x", expand=True)
         self.output_entry.state(["disabled"])
         self.output_entry.bind("<Return>", lambda event: self.export())
+        self.include_code = tk.BooleanVar(value=True)
+        ttk.Checkbutton(left, text="在文件名中包含参数码", variable=self.include_code,
+                        command=self.update_filename).grid(row=3, column=0, sticky="w")
 
         controls = ttk.Frame(outer)
-        controls.grid(row=1, column=1, sticky="nsew")
+        controls.grid(row=2, column=1, sticky="nsew")
+        initial_values = settings_text(settings)
         for label, fields in GROUPS:
             group = ttk.LabelFrame(controls, text=label, padding=(10, 6))
             group.pack(fill="x", pady=(0, 8))
             group.columnconfigure(0, weight=1)
             for row, field in enumerate(fields):
                 ttk.Label(group, text=field.label).grid(row=row, column=0, sticky="w", pady=2)
-                variable = tk.StringVar(value=f"{getattr(settings, field.key):g}")
+                variable = tk.StringVar(value=initial_values[field.key])
                 self.variables[field.key] = variable
                 control = ttk.Spinbox(
                     group, from_=field.minimum, to=field.maximum,
                     increment=field.step, textvariable=variable, width=9,
                 )
                 control.grid(row=row, column=1, padx=(12, 0), pady=2)
-                variable.trace_add("write", self.queue_preview)
+                variable.trace_add("write", self.parameters_changed)
         self.timing = ttk.Label(controls, style="Muted.TLabel", wraplength=280)
         self.timing.pack(fill="x", pady=(1, 8))
-        ttk.Button(controls, text="保存配置", command=self.save_configuration).pack(anchor="w")
+        config_buttons = ttk.Frame(controls)
+        config_buttons.pack(fill="x")
+        ttk.Button(config_buttons, text="保存配置", command=self.save_configuration).pack(side="left")
+        ttk.Button(config_buttons, text="导出参数", command=self.copy_code).pack(side="left", padx=4)
+        ttk.Label(controls, text="导入参数码（粘贴即应用）").pack(anchor="w", pady=(6, 0))
+        self.code_input = ttk.Entry(controls)
+        self.code_input.pack(fill="x")
+        self.code_input.bind("<<Paste>>", self.paste_code)
+        self.code_input.bind("<Return>", lambda e: self.apply_code(self.code_input.get()))
 
         actions = ttk.Frame(outer)
-        actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        actions.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Label(outer, text="by Enoogo", style="Muted.TLabel").grid(row=4, column=1, sticky="e")
         self.export_button = ttk.Button(
             actions, text="导出 GIF…", command=self.export, style="Export.TButton",
         )
         self.export_button.pack(side="right")
         self.export_button.state(["disabled"])
+        self.batch_button = ttk.Button(actions, text="批量导出…", command=self.batch_export)
+        self.batch_button.pack(side="right", padx=6)
+        self.batch_button.state(["disabled"])
         self.status = ttk.Label(actions, style="Muted.TLabel", wraplength=510)
         self.status.pack(side="left", fill="x", expand=True, padx=(0, 12))
         if drop_format:
@@ -325,42 +546,129 @@ class BounceApp:
         self.queue_preview()
 
     def settings(self):
-        return parse_settings({key: variable.get() for key, variable in self.variables.items()})
+        return parse_settings(self.field_values())
 
     def choose_image(self):
-        path = filedialog.askopenfilename(
+        paths = filedialog.askopenfilenames(
             parent=self.root, title="选择图片",
             filetypes=[("图片", "*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff"), ("所有文件", "*.*")],
         )
-        if path:
-            self.open_image(Path(path))
+        if paths:
+            self.open_images(paths)
 
     def drop_image(self, event):
         paths = self.root.tk.splitlist(event.data)
-        if len(paths) != 1:
-            self.status.configure(text="请一次拖入一张图片。")
-            return "refuse_drop"
-        # Let the OS finish the drag before opening files or focusing an entry.
-        self.root.after_idle(self.open_image, Path(paths[0]))
+        self.root.after_idle(self.open_images, paths)
         return "copy"
 
-    def open_image(self, path):
-        try:
-            source = load_image(path)
-        except (OSError, ValueError, Image.DecompressionBombError) as error:
-            messagebox.showerror("无法打开图片", str(error), parent=self.root)
-            return False
-        self.source, self.source_path = source, path
+    def open_images(self, paths):
+        errors = []
+        start = len(self.tabs)
+        for path in map(Path, paths):
+            try:
+                data = path.read_bytes()
+                load_image(BytesIO(data))
+            except (OSError, ValueError, Image.DecompressionBombError) as error:
+                errors.append(f"{path.name}：{error}")
+                continue
+            values = (self.field_values() if self.active is None else settings_text(self.defaults))
+            index = len(self.tabs)
+            self.tabs.append(ImageTab(path, data, values, path.stem + ".gif"))
+            ttk.Radiobutton(self.tab_bar, text=path.name, style="Toolbutton",
+                            variable=self.tab_selection, value=index,
+                            command=lambda i=index: self.select_tab(i)).pack(side="left")
+        if len(self.tabs) > start:
+            self.select_tab(start)
+            self.tab_canvas.update_idletasks()
+            button = self.tab_bar.winfo_children()[start]
+            self.tab_canvas.xview_moveto(button.winfo_x() / max(1, self.tab_bar.winfo_width()))
+        if errors:
+            messagebox.showerror("部分图片无法打开", "\n".join(errors), parent=self.root)
+
+    def field_values(self):
+        return {key: variable.get() for key, variable in self.variables.items()}
+
+    def remember_tab(self):
+        if self.active is not None:
+            self.active.values = self.field_values()
+            self.active.filename = self.output_name.get()
+            self.active.include_code = self.include_code.get()
+
+    def select_tab(self, index):
+        self.remember_tab()
+        self.loading = True
+        self.active = tab = self.tabs[index]
+        self.tab_selection.set(index)
+        path = tab.path
+        self.source = load_image(BytesIO(tab.data))
+        self.set_fields(tab.values)
+        self.output_name.set(tab.filename)
+        self.include_code.set(tab.include_code)
+        self.code_input.delete(0, "end")
+        self.loading = False
+        self.update_filename()
         self.filename.configure(text=path.name)
-        self.output_name.set(f"{path.stem}_Q弹.gif")
         self.output_entry.state(["!disabled"])
-        self.output_entry.focus_set()
-        self.output_entry.selection_range(0, len(self.output_name.get()) - 4)
-        self.status.configure(text=f"已载入图片 · {source.width} × {source.height} · 可修改文件名后导出")
+        self.status.configure(text=f"{path.name} · {self.source.width} × {self.source.height}")
         if self.export_future is None:
             self.export_button.state(["!disabled"])
+            self.batch_button.state(["!disabled"])
+        if self.animation_job is not None:
+            self.root.after_cancel(self.animation_job)
+            self.animation_job = None
+        self.preview.delete("all")
         self.queue_preview()
-        return True
+
+    def set_fields(self, values):
+        for key, value in values.items():
+            self.variables[key].set(value)
+
+    def parameters_changed(self, *_):
+        if not self.loading:
+            self.update_filename()
+            self.queue_preview()
+
+    def update_filename(self):
+        if self.active is None:
+            return
+        try:
+            name, suffix = self.active.output(self.output_name.get(), self.include_code.get(), self.settings())
+        except ValueError:
+            return
+        self.output_name.set(name)
+        self.active.suffix = suffix
+
+    def copy_code(self):
+        try:
+            code = encode_settings(self.settings())
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+        except (ValueError, tk.TclError) as error:
+            self.status.configure(text=str(error))
+            return
+        self.status.configure(text=f"参数码已复制 · {code}")
+
+    def paste_code(self, _):
+        try:
+            code = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return "break"
+        self.code_input.delete(0, "end")
+        self.code_input.insert(0, code)
+        self.apply_code(code)
+        return "break"
+
+    def apply_code(self, code):
+        try:
+            settings = decode_settings(code)
+        except ValueError as error:
+            self.status.configure(text=str(error))
+            return
+        self.loading = True
+        self.set_fields(settings_text(settings))
+        self.loading = False
+        self.parameters_changed()
+        self.status.configure(text="已应用全部 10 项参数")
 
     def queue_preview(self, *_):
         if self.refresh_job is not None:
@@ -411,7 +719,9 @@ class BounceApp:
 
     def save_configuration(self):
         try:
-            save_settings(self.settings())
+            settings = self.settings()
+            save_settings(settings)
+            self.defaults = settings
         except (OSError, ValueError) as error:
             messagebox.showerror("未能保存配置", str(error), parent=self.root)
             return
@@ -425,34 +735,78 @@ class BounceApp:
         except ValueError as error:
             messagebox.showerror("请检查参数", str(error), parent=self.root)
             return
-        filename = Path(self.output_name.get().strip()).name or f"{self.source_path.stem}_Q弹.gif"
+        self.update_filename()
+        filename = Path(self.output_name.get()).name
         name = filedialog.asksaveasfilename(
             parent=self.root, title="导出 GIF", defaultextension=".gif",
             filetypes=[("GIF 动图", "*.gif")],
-            initialdir=self.source_path.parent, initialfile=filename,
+            initialdir=self.export_directory(), initialfile=filename,
         )
         if not name:
             return
         destination = Path(name)
         self.export_button.state(["disabled"])
+        self.batch_button.state(["disabled"])
         self.status.configure(text="正在生成 GIF…")
         self.export_future = self.pool.submit(export_gif, self.source, settings, destination)
         self.root.after(50, self.check_export, destination)
 
-    def check_export(self, destination):
+    def export_directory(self):
+        directory = downloads_folder()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return Path.home()
+        return directory
+
+    def batch_export(self):
+        if not self.tabs or self.export_future is not None:
+            return
+        self.remember_tab()
+        jobs = []
+        for index, tab in enumerate(self.tabs):
+            try:
+                settings = parse_settings(tab.values)
+                filename, _ = tab.output(tab.filename, tab.include_code, settings)
+                if (any(c in '<>:"/\\|?*' or ord(c) < 32 for c in filename)
+                        or PureWindowsPath(filename).is_reserved()):
+                    raise ValueError("文件名含有无效字符或保留名称。")
+            except ValueError as error:
+                self.select_tab(index)
+                messagebox.showerror("请检查标签页", f"{tab.path.name}：{error}", parent=self.root)
+                return
+            jobs.append((tab.path.name, tab.data, settings, filename))
+        directory = filedialog.askdirectory(parent=self.root, title="选择批量导出目录",
+                                             initialdir=self.export_directory())
+        if not directory:
+            return
+        self.export_button.state(["disabled"])
+        self.batch_button.state(["disabled"])
+        self.status.configure(text=f"正在导出 {len(jobs)} 张 GIF…")
+        self.export_future = self.pool.submit(export_batch, jobs, Path(directory))
+        self.root.after(50, self.check_export, Path(directory), True)
+
+    def check_export(self, destination, batch=False):
         if not self.export_future.done():
-            self.root.after(50, self.check_export, destination)
+            self.root.after(50, self.check_export, destination, batch)
             return
         try:
-            (width, height), cycle = self.export_future.result()
-        except (OSError, ValueError) as error:
+            result = self.export_future.result()
+            if batch:
+                count, errors = result
+                self.status.configure(text=f"已导出 {count} 张 · 失败 {len(errors)} 张 · {destination}")
+                if errors:
+                    messagebox.showerror("部分 GIF 未能导出", "\n".join(errors), parent=self.root)
+            else:
+                (width, height), cycle = result
+                self.status.configure(text=f"已导出 {destination.name} · {width} × {height} · {cycle / 1000:g} 秒/轮")
+        except Exception as error:
             self.status.configure(text="导出失败")
             messagebox.showerror("未能导出 GIF", str(error), parent=self.root)
-        else:
-            self.status.configure(text=f"已导出 {destination.name} · {width} × {height} · {cycle / 1000:g} 秒/轮")
         finally:
             self.export_future = None
             self.export_button.state(["!disabled"])
+            self.batch_button.state(["!disabled"])
 
     def close(self):
         self.pool.shutdown(wait=False)
@@ -461,16 +815,17 @@ class BounceApp:
 
 def main():
     root, drop_format, drop_status = create_window()
+    path = CONFIG_PATH if CONFIG_PATH.exists() else DEFAULT_CONFIG_PATH
     try:
-        settings = load_settings()
+        settings = load_settings(path)
     except (OSError, ValueError) as error:
         root.withdraw()
-        messagebox.showerror("无法读取配置", f"{CONFIG_PATH.name}\n{error}", parent=root)
+        messagebox.showerror("无法读取配置", f"{path.name}\n{error}", parent=root)
         root.destroy()
         return
     app = BounceApp(root, settings, drop_format, drop_status)
     if len(sys.argv) > 1:
-        root.after_idle(app.open_image, Path(sys.argv[1]))
+        root.after_idle(app.open_images, sys.argv[1:])
     root.mainloop()
 
 

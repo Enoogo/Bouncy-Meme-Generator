@@ -12,7 +12,7 @@ os.environ["PROCESSOR_ARCHITECTURE"] = "AMD64"
 
 analysis = Analysis(
     [str(project_dir / "q_bounce_gui.py")],
-    datas=[(str(project_dir / "q_bounce_config.json"), ".")],
+    datas=[(str(project_dir / name), ".") for name in ("q_bounce_config.json", "LICENSE")],
     excludes=[
         # The app processes local files in a background thread.
         "_hashlib",
