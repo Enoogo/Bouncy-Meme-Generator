@@ -10,7 +10,7 @@ from fractions import Fraction
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
@@ -37,6 +37,8 @@ class Settings:
     ease_start_percent: float
     ease_end_percent: float
     transition_frames: int
+    base_height: float = 100
+    base_height_unit: str = "%"
 
 
 @dataclass(frozen=True)
@@ -46,40 +48,45 @@ class Field:
     minimum: float
     maximum: float
     step: float
+    unit: str
 
 
 SHAPE = (
-    Field("base_width_px", "原高时的宽度（像素）", 16, 4096, 1),
-    Field("pressed_height_percent", "压到底的高度（%）", 1, 100, 0.5),
-    Field("pressed_width_ratio", "压到底的宽度（倍）", 1, 8, 0.05),
+    Field("base_height", "舒张结束的高度", 1, 4096, 1, "%"),
+    Field("base_width_px", "舒张结束的宽度", 16, 4096, 1, "px"),
+    Field("pressed_height_percent", "压缩结束的高度", 1, 100, 0.5, "%"),
+    Field("pressed_width_ratio", "压缩结束的宽度", 1, 8, 0.05, "倍"),
 )
 TIMING = (
-    Field("press_ms", "下压时长（毫秒）", MIN_FRAME_MS, 10000, 10),
-    Field("release_ms", "上弹时长（毫秒）", MIN_FRAME_MS, 10000, 10),
-    Field("top_hold_ms", "顶部停顿（毫秒）", 0, 10000, 10),
-    Field("bottom_hold_ms", "底部停顿（毫秒）", 0, 10000, 10),
+    Field("press_ms", "下压时长", MIN_FRAME_MS, 10000, 10, "ms"),
+    Field("release_ms", "上弹时长", MIN_FRAME_MS, 10000, 10, "ms"),
+    Field("top_hold_ms", "顶部停顿", 0, 10000, 10, "ms"),
+    Field("bottom_hold_ms", "底部停顿", 0, 10000, 10, "ms"),
 )
 EASING = (
-    Field("ease_start_percent", "起步加速距离（%）", 0, 100, 1),
-    Field("ease_end_percent", "到位减速距离（%）", 0, 100, 1),
-    Field("transition_frames", "每段最多过渡帧", 1, 120, 1),
+    Field("ease_start_percent", "起步加速距离", 0, 100, 1, "%"),
+    Field("ease_end_percent", "到位减速距离", 0, 100, 1, "%"),
+    Field("transition_frames", "每段最多过渡帧", 1, 120, 1, "帧"),
 )
 GROUPS = (("形变", SHAPE), ("节奏", TIMING), ("缓冲和流畅度", EASING))
 INTEGER_FIELDS = {"base_width_px", "transition_frames", *(field.key for field in TIMING)}
 
 
 def parse_settings(values):
-    parsed = {}
+    unit = values.get("base_height_unit", "%")
+    if unit not in ("%", "px"):
+        raise ValueError("舒张结束的高度请选择 % 或 px。")
+    parsed = {"base_height_unit": unit}
     for _, group in GROUPS:
         for field in group:
-            value = values.get(field.key, "")
+            value = values.get(field.key, 100 if field.key == "base_height" else "")
             try:
                 number = float(value)
             except (TypeError, ValueError):
                 raise ValueError(f"{field.label}需要填写数字。") from None
             if not field.minimum <= number <= field.maximum:
                 raise ValueError(f"{field.label}的范围是 {field.minimum:g}–{field.maximum:g}。")
-            if field.key in INTEGER_FIELDS:
+            if field.key in INTEGER_FIELDS or (field.key == "base_height" and unit == "px"):
                 if not number.is_integer():
                     raise ValueError(f"{field.label}需要填写整数。")
                 number = int(number)
@@ -92,8 +99,12 @@ def parse_settings(values):
 
 
 # This order, baseline and step size are part of the share-code format.
-CODE_FIELDS = tuple(asdict(Settings(300, 49, 2, 60, 90, 160, 170, 10, 14, 3)).items())
+CODE_FIELDS = (("base_width_px", 300), ("pressed_height_percent", 49), ("pressed_width_ratio", 2),
+               ("press_ms", 60), ("release_ms", 90), ("top_hold_ms", 160), ("bottom_hold_ms", 170),
+               ("ease_start_percent", 10), ("ease_end_percent", 14), ("transition_frames", 3))
 CODE_STEPS = tuple(map(Fraction, ("1", "0.5", "0.05", "10", "10", "10", "10", "1", "1", "1")))
+EXTENDED_FIELDS = CODE_FIELDS + (("base_height", 100), ("base_height_unit", 0))
+EXTENDED_STEPS = CODE_STEPS + (1, 1)
 ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
@@ -136,14 +147,14 @@ def encode_settings(settings):
     payload = bytearray([1])
     single_step = 0
     changes = 0
-    small = [0] * len(CODE_FIELDS)
-    for i, (key, baseline) in enumerate(CODE_FIELDS):
-        value = getattr(settings, key)
+    small = [0] * len(EXTENDED_FIELDS)
+    for i, (key, baseline) in enumerate(EXTENDED_FIELDS):
+        value = int(settings.base_height_unit == "px") if key == "base_height_unit" else getattr(settings, key)
         delta = Fraction(str(value)) - baseline
         if not delta:
             continue
         changes += 1
-        steps = delta / CODE_STEPS[i]
+        steps = delta / EXTENDED_STEPS[i]
         small[i] = signed_code(steps) if steps.denominator == 1 else 5
         if steps.denominator == 1:
             payload.extend(varint(i + (signed_code(steps) << 4)))
@@ -160,8 +171,9 @@ def encode_settings(settings):
     if not changes or (changes == 1 and single_step):
         return ALPHABET[single_step]
     sparse = base36(int.from_bytes(payload, "big"))
-    if max(small) > 4:
+    if max(small) > 4 or any(small[len(CODE_FIELDS):]):
         return sparse
+    small = small[:len(CODE_FIELDS)]
     # Reserve a leading zero for combinations within two steps on every dial.
     radix = 3 if max(small) < 3 else 5
     rank = sum(digit * radix ** i for i, digit in enumerate(small))
@@ -185,10 +197,10 @@ def decode_settings(text):
             for i, (key, baseline) in enumerate(CODE_FIELDS):
                 number, digit = divmod(number, radix)
                 values[key] = baseline + signed_value(digit) * CODE_STEPS[i]
-        elif 0 < number <= 20:
+        elif 0 < number <= 2 * len(EXTENDED_FIELDS):
             i = (number - 1) // 2
-            key, baseline = CODE_FIELDS[i]
-            values[key] = baseline + CODE_STEPS[i] * (1 if number % 2 == 0 else -1)
+            key, baseline = EXTENDED_FIELDS[i]
+            values[key] = baseline + EXTENDED_STEPS[i] * (1 if number % 2 == 0 else -1)
         elif number:
             data = iter(number.to_bytes((number.bit_length() + 7) // 8, "big"))
             if next(data) != 1:
@@ -199,15 +211,19 @@ def decode_settings(text):
                     break
                 header = first if first < 128 else (first & 127) + (read_varint(data) << 7)
                 i, steps = header % 16, header >> 4
-                key, baseline = CODE_FIELDS[i]
+                key, baseline = EXTENDED_FIELDS[i]
                 if steps:
-                    values[key] = baseline + signed_value(steps) * CODE_STEPS[i]
+                    values[key] = baseline + signed_value(steps) * EXTENDED_STEPS[i]
                 else:
                     milli = read_varint(data)
                     if milli:
                         values[key] = baseline + Fraction(signed_value(milli), 1000)
                     else:
                         values[key] = struct.unpack(">d", bytes([next(data) for _ in range(8)]))[0]
+        if "base_height_unit" in values:
+            if values["base_height_unit"] != 1:
+                raise ValueError
+            values["base_height_unit"] = "px"
         settings = parse_settings(values)
         if encode_settings(settings) == code:
             return settings
@@ -276,7 +292,10 @@ class Frame:
 def animation_plan(source_size, settings):
     source_width, source_height = source_size
     base_width = settings.base_width_px
-    base_height = max(1, round(source_height * base_width / source_width))
+    height = settings.base_height
+    if settings.base_height_unit == "%":
+        height = source_height * base_width / source_width * (height / 100)
+    base_height = max(1, round(height))
     wide_width = round(base_width * settings.pressed_width_ratio)
     low_height = max(1, round(base_height * settings.pressed_height_percent / 100))
     start_distance = settings.ease_start_percent / 100
@@ -389,8 +408,75 @@ class ImageTab:
         return stem + suffix + ".gif", suffix
 
 
+class SelectableLabel(ttk.Label):
+    """Let ttk size the caption and let a read-only Text handle native selection."""
+
+    def __init__(self, parent, **options):
+        super().__init__(parent, **options)
+        style = ttk.Style(self)
+        name = self.cget("style") or "TLabel"
+        self.content = tk.Text(self, wrap="char", height=1, width=1, borderwidth=0,
+                               highlightthickness=0, padx=0, pady=0, takefocus=True,
+                               font=style.lookup(name, "font"),
+                               foreground=style.lookup(name, "foreground"),
+                               background=style.lookup(name, "background"), cursor="xterm")
+        self.content.place(relwidth=1, relheight=1)
+        self.set_text(self.cget("text"))
+
+    def set_text(self, text):
+        super().configure(text=text)
+        self.content.configure(state="normal")
+        self.content.delete("1.0", "end")
+        self.content.insert("1.0", text)
+        self.content.configure(state="disabled")
+
+
+def select_control_caption(event):
+    widget = event.widget
+    text = widget.get() if isinstance(widget, ttk.Combobox) else widget.cget("text")
+    popup = tk.Toplevel(widget)
+    popup.overrideredirect(True)
+    popup.transient(widget.winfo_toplevel())
+    entry = ttk.Entry(popup, width=max(12, min(80, len(text) * 2)))
+    entry.insert(0, text)
+    entry.configure(state="readonly")
+    entry.pack()
+    entry.selection_range(0, "end")
+    popup.update_idletasks()
+    x = min(event.x_root, widget.winfo_screenwidth() - popup.winfo_reqwidth())
+    popup.geometry(f"+{max(0, x)}+{event.y_root}")
+    entry.focus_set()
+    entry.bind("<Escape>", lambda _: popup.destroy())
+    entry.bind("<FocusOut>", lambda _: popup.destroy())
+    return "break"
+
+
+def show_error(title, message, parent):
+    dialog = tk.Toplevel(parent)
+    dialog.title(title)
+    if parent.winfo_viewable():
+        dialog.transient(parent)
+    body = ttk.Frame(dialog, padding=12)
+    body.pack(fill="both", expand=True)
+    text = tk.Text(body, wrap="word", width=56, height=min(14, max(3, message.count("\n") + 2)))
+    scroll = ttk.Scrollbar(body, command=text.yview)
+    scroll.pack(side="right", fill="y")
+    text.configure(yscrollcommand=scroll.set)
+    text.pack(fill="both", expand=True)
+    text.insert("1.0", message)
+    text.configure(state="disabled")
+    button = ttk.Button(dialog, text="确定", command=dialog.destroy)
+    button.pack(pady=(0, 8))
+    button.bind("<Button-3>", select_control_caption)
+    dialog.bind("<Escape>", lambda _: dialog.destroy())
+    dialog.bind("<Return>", lambda _: dialog.destroy())
+    dialog.grab_set()
+    text.focus_set()
+    dialog.wait_window()
+
+
 def settings_text(settings):
-    return {key: str(int(value)) if int(value) == value else str(value)
+    return {key: str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
             for key, value in asdict(settings).items()}
 
 
@@ -422,7 +508,7 @@ def export_batch(jobs, directory):
 class BounceApp:
     def __init__(self, root, settings, drop_format=None, drop_status=""):
         self.root = root
-        root.title("Q 弹 GIF 制作器")
+        root.title("Q弹表情包制作器")
         root.geometry("880x740")
         root.minsize(780, 700)
         self.defaults = settings
@@ -440,7 +526,13 @@ class BounceApp:
 
         style = ttk.Style(root)
         style.theme_use("clam")
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 20, "bold"))
+        unit_font = ("Microsoft YaHei UI", 8)
+        style.configure("Unit.TLabel", foreground="#666666", font=unit_font)
+        style.configure("Unit.TCombobox", foreground="#666666")
+        style.map("Unit.TCombobox", foreground=[("readonly", "#666666")])
+        style.configure("Preview.TLabel", foreground="#4f4264", background="#f0edf6")
+        for widget_class in ("TButton", "TCheckbutton", "TRadiobutton", "TCombobox"):
+            root.bind_class(widget_class, "<Button-3>", select_control_caption)
         style.configure("Muted.TLabel", foreground="#544c66")
         style.configure("Export.TButton", background="#5535a1", foreground="white", padding=(14, 8))
         style.map("Export.TButton", background=[("disabled", "#787283"), ("active", "#452780")])
@@ -449,9 +541,6 @@ class BounceApp:
         outer.pack(expand=True, fill="both")
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(2, weight=1)
-        ttk.Label(outer, text="Q 弹 GIF 制作器", style="Title.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 14)
-        )
 
         tabs_row = ttk.Frame(outer)
         tabs_row.grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -473,15 +562,17 @@ class BounceApp:
         pick_row = ttk.Frame(left)
         pick_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         ttk.Button(pick_row, text="选择图片…", command=self.choose_image).pack(side="left")
-        self.filename = ttk.Label(pick_row, text="未选择图片", style="Muted.TLabel", width=28)
+        self.filename = SelectableLabel(pick_row, text="未选择图片", style="Muted.TLabel", width=28)
         self.filename.pack(side="left", padx=8)
         self.preview = tk.Canvas(left, background="#f0edf6", highlightthickness=0, width=360, height=450)
         self.preview.grid(row=1, column=0, sticky="nsew")
         self.preview.bind("<Configure>", self.queue_preview)
         self.preview.bind("<Double-Button-1>", lambda event: self.choose_image())
+        self.prompt = SelectableLabel(self.preview, text="", style="Preview.TLabel")
+        self.prompt.content.bind("<Double-Button-1>", lambda event: self.choose_image())
         name_row = ttk.Frame(left)
         name_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(name_row, text="输出文件名").pack(side="left", padx=(0, 8))
+        SelectableLabel(name_row, text="输出文件名").pack(side="left", padx=(0, 8))
         self.output_name = tk.StringVar()
         self.output_entry = ttk.Entry(name_row, textvariable=self.output_name)
         self.output_entry.pack(side="left", fill="x", expand=True)
@@ -491,15 +582,37 @@ class BounceApp:
         ttk.Checkbutton(left, text="在文件名中包含参数码", variable=self.include_code,
                         command=self.update_filename).grid(row=3, column=0, sticky="w")
 
-        controls = ttk.Frame(outer)
-        controls.grid(row=2, column=1, sticky="nsew")
+        panel = ttk.Frame(outer)
+        panel.grid(row=2, column=1, sticky="nsew")
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
+        viewport = tk.Canvas(panel, width=1, height=1, highlightthickness=0,
+                             background=style.lookup("TFrame", "background"))
+        viewport.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=viewport.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        viewport.configure(yscrollcommand=scroll.set)
+        controls = ttk.Frame(viewport)
+        viewport.create_window(0, 0, anchor="nw", window=controls)
+
+        def fit_controls(_):
+            viewport.configure(width=controls.winfo_reqwidth(), scrollregion=viewport.bbox("all"))
+            if controls.winfo_reqheight() > viewport.winfo_height():
+                scroll.grid()
+            else:
+                scroll.grid_remove()
+                viewport.yview_moveto(0)
+
+        controls.bind("<Configure>", fit_controls)
+        viewport.bind("<Configure>", fit_controls)
         initial_values = settings_text(settings)
         for label, fields in GROUPS:
-            group = ttk.LabelFrame(controls, text=label, padding=(10, 6))
+            group = ttk.LabelFrame(controls, padding=(10, 6))
+            group.configure(labelwidget=SelectableLabel(group, text=label))
             group.pack(fill="x", pady=(0, 8))
             group.columnconfigure(0, weight=1)
             for row, field in enumerate(fields):
-                ttk.Label(group, text=field.label).grid(row=row, column=0, sticky="w", pady=2)
+                SelectableLabel(group, text=field.label).grid(row=row, column=0, sticky="w", pady=2)
                 variable = tk.StringVar(value=initial_values[field.key])
                 self.variables[field.key] = variable
                 control = ttk.Spinbox(
@@ -507,14 +620,23 @@ class BounceApp:
                     increment=field.step, textvariable=variable, width=9,
                 )
                 control.grid(row=row, column=1, padx=(12, 0), pady=2)
+                if field.key == "base_height":
+                    unit = tk.StringVar(value=settings.base_height_unit)
+                    self.variables["base_height_unit"] = unit
+                    unit_control = ttk.Combobox(group, textvariable=unit, values=("%", "px"),
+                                                width=3, state="readonly", font=unit_font, style="Unit.TCombobox")
+                    unit.trace_add("write", self.parameters_changed)
+                else:
+                    unit_control = SelectableLabel(group, text=field.unit, style="Unit.TLabel", width=5)
+                unit_control.grid(row=row, column=2, sticky="w", padx=(5, 0))
                 variable.trace_add("write", self.parameters_changed)
-        self.timing = ttk.Label(controls, style="Muted.TLabel", wraplength=280)
+        self.timing = SelectableLabel(controls, style="Muted.TLabel", wraplength=280)
         self.timing.pack(fill="x", pady=(1, 8))
         config_buttons = ttk.Frame(controls)
         config_buttons.pack(fill="x")
         ttk.Button(config_buttons, text="保存配置", command=self.save_configuration).pack(side="left")
         ttk.Button(config_buttons, text="导出参数", command=self.copy_code).pack(side="left", padx=4)
-        ttk.Label(controls, text="导入参数码（粘贴即应用）").pack(anchor="w", pady=(6, 0))
+        SelectableLabel(controls, text="导入参数码（粘贴即应用）").pack(anchor="w", pady=(6, 0))
         self.code_input = ttk.Entry(controls)
         self.code_input.pack(fill="x")
         self.code_input.bind("<<Paste>>", self.paste_code)
@@ -522,7 +644,7 @@ class BounceApp:
 
         actions = ttk.Frame(outer)
         actions.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Label(outer, text="by Enoogo", style="Muted.TLabel").grid(row=4, column=1, sticky="e")
+        SelectableLabel(outer, text="by Enoogo", style="Muted.TLabel").grid(row=4, column=1, sticky="e")
         self.export_button = ttk.Button(
             actions, text="导出 GIF…", command=self.export, style="Export.TButton",
         )
@@ -531,7 +653,7 @@ class BounceApp:
         self.batch_button = ttk.Button(actions, text="批量导出…", command=self.batch_export)
         self.batch_button.pack(side="right", padx=6)
         self.batch_button.state(["disabled"])
-        self.status = ttk.Label(actions, style="Muted.TLabel", wraplength=510)
+        self.status = SelectableLabel(actions, style="Muted.TLabel", wraplength=510)
         self.status.pack(side="left", fill="x", expand=True, padx=(0, 12))
         if drop_format:
             try:
@@ -542,7 +664,7 @@ class BounceApp:
             except tk.TclError:
                 drop_status = "拖放组件无法注册。仍可点击「选择图片」。"
         if drop_status:
-            self.status.configure(text=drop_status)
+            self.status.set_text(drop_status)
         self.queue_preview()
 
     def settings(self):
@@ -583,7 +705,7 @@ class BounceApp:
             button = self.tab_bar.winfo_children()[start]
             self.tab_canvas.xview_moveto(button.winfo_x() / max(1, self.tab_bar.winfo_width()))
         if errors:
-            messagebox.showerror("部分图片无法打开", "\n".join(errors), parent=self.root)
+            show_error("部分图片无法打开", "\n".join(errors), parent=self.root)
 
     def field_values(self):
         return {key: variable.get() for key, variable in self.variables.items()}
@@ -607,9 +729,9 @@ class BounceApp:
         self.code_input.delete(0, "end")
         self.loading = False
         self.update_filename()
-        self.filename.configure(text=path.name)
+        self.filename.set_text(path.name)
         self.output_entry.state(["!disabled"])
-        self.status.configure(text=f"{path.name} · {self.source.width} × {self.source.height}")
+        self.status.set_text(f"{path.name} · {self.source.width} × {self.source.height}")
         if self.export_future is None:
             self.export_button.state(["!disabled"])
             self.batch_button.state(["!disabled"])
@@ -644,9 +766,9 @@ class BounceApp:
             self.root.clipboard_clear()
             self.root.clipboard_append(code)
         except (ValueError, tk.TclError) as error:
-            self.status.configure(text=str(error))
+            self.status.set_text(str(error))
             return
-        self.status.configure(text=f"参数码已复制 · {code}")
+        self.status.set_text(f"参数码已复制 · {code}")
 
     def paste_code(self, _):
         try:
@@ -662,13 +784,13 @@ class BounceApp:
         try:
             settings = decode_settings(code)
         except ValueError as error:
-            self.status.configure(text=str(error))
+            self.status.set_text(str(error))
             return
         self.loading = True
         self.set_fields(settings_text(settings))
         self.loading = False
         self.parameters_changed()
-        self.status.configure(text="已应用全部 10 项参数")
+        self.status.set_text("已应用全部 11 项参数")
 
     def queue_preview(self, *_):
         if self.refresh_job is not None:
@@ -680,11 +802,11 @@ class BounceApp:
         try:
             settings = self.settings()
         except ValueError as error:
-            self.timing.configure(text=str(error))
+            self.timing.set_text(str(error))
             return
         cycle = settings.press_ms + settings.release_ms + settings.top_hold_ms + settings.bottom_hold_ms
-        self.timing.configure(
-            text=f"下压速度为上弹的 {settings.release_ms / settings.press_ms:.2f} 倍 · {cycle / 1000:g} 秒/轮"
+        self.timing.set_text(
+            f"下压速度为上弹的 {settings.release_ms / settings.press_ms:.2f} 倍 · {cycle / 1000:g} 秒/轮"
         )
         if self.animation_job is not None:
             self.root.after_cancel(self.animation_job)
@@ -693,7 +815,8 @@ class BounceApp:
         width, height = self.preview.winfo_width(), self.preview.winfo_height()
         if self.source is None:
             prompt = "把图片拖到这里" if self.can_drop else "选择一张图片"
-            self.preview.create_text(width // 2, height // 2, text=prompt, fill="#4f4264")
+            self.prompt.set_text(prompt)
+            self.preview.create_window(width // 2, height // 2, window=self.prompt)
             return
         (canvas_width, canvas_height), plan = animation_plan(self.source.size, settings)
         scale = min(max(1, width - 32) / canvas_width, max(1, height - 32) / canvas_height)
@@ -723,9 +846,9 @@ class BounceApp:
             save_settings(settings)
             self.defaults = settings
         except (OSError, ValueError) as error:
-            messagebox.showerror("未能保存配置", str(error), parent=self.root)
+            show_error("未能保存配置", str(error), parent=self.root)
             return
-        self.status.configure(text=f"已保存 {CONFIG_PATH.name}")
+        self.status.set_text(f"已保存 {CONFIG_PATH.name}")
 
     def export(self):
         if self.source is None or self.export_future is not None:
@@ -733,7 +856,7 @@ class BounceApp:
         try:
             settings = self.settings()
         except ValueError as error:
-            messagebox.showerror("请检查参数", str(error), parent=self.root)
+            show_error("请检查参数", str(error), parent=self.root)
             return
         self.update_filename()
         filename = Path(self.output_name.get()).name
@@ -747,7 +870,7 @@ class BounceApp:
         destination = Path(name)
         self.export_button.state(["disabled"])
         self.batch_button.state(["disabled"])
-        self.status.configure(text="正在生成 GIF…")
+        self.status.set_text("正在生成 GIF…")
         self.export_future = self.pool.submit(export_gif, self.source, settings, destination)
         self.root.after(50, self.check_export, destination)
 
@@ -773,7 +896,7 @@ class BounceApp:
                     raise ValueError("文件名含有无效字符或保留名称。")
             except ValueError as error:
                 self.select_tab(index)
-                messagebox.showerror("请检查标签页", f"{tab.path.name}：{error}", parent=self.root)
+                show_error("请检查标签页", f"{tab.path.name}：{error}", parent=self.root)
                 return
             jobs.append((tab.path.name, tab.data, settings, filename))
         directory = filedialog.askdirectory(parent=self.root, title="选择批量导出目录",
@@ -782,7 +905,7 @@ class BounceApp:
             return
         self.export_button.state(["disabled"])
         self.batch_button.state(["disabled"])
-        self.status.configure(text=f"正在导出 {len(jobs)} 张 GIF…")
+        self.status.set_text(f"正在导出 {len(jobs)} 张 GIF…")
         self.export_future = self.pool.submit(export_batch, jobs, Path(directory))
         self.root.after(50, self.check_export, Path(directory), True)
 
@@ -794,15 +917,15 @@ class BounceApp:
             result = self.export_future.result()
             if batch:
                 count, errors = result
-                self.status.configure(text=f"已导出 {count} 张 · 失败 {len(errors)} 张 · {destination}")
+                self.status.set_text(f"已导出 {count} 张 · 失败 {len(errors)} 张 · {destination}")
                 if errors:
-                    messagebox.showerror("部分 GIF 未能导出", "\n".join(errors), parent=self.root)
+                    show_error("部分 GIF 未能导出", "\n".join(errors), parent=self.root)
             else:
                 (width, height), cycle = result
-                self.status.configure(text=f"已导出 {destination.name} · {width} × {height} · {cycle / 1000:g} 秒/轮")
+                self.status.set_text(f"已导出 {destination.name} · {width} × {height} · {cycle / 1000:g} 秒/轮")
         except Exception as error:
-            self.status.configure(text="导出失败")
-            messagebox.showerror("未能导出 GIF", str(error), parent=self.root)
+            self.status.set_text("导出失败")
+            show_error("未能导出 GIF", str(error), parent=self.root)
         finally:
             self.export_future = None
             self.export_button.state(["!disabled"])
@@ -820,7 +943,7 @@ def main():
         settings = load_settings(path)
     except (OSError, ValueError) as error:
         root.withdraw()
-        messagebox.showerror("无法读取配置", f"{path.name}\n{error}", parent=root)
+        show_error("无法读取配置", f"{path.name}\n{error}", parent=root)
         root.destroy()
         return
     app = BounceApp(root, settings, drop_format, drop_status)

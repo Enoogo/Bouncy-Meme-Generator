@@ -1,4 +1,6 @@
 {
+  "base_height": 100,
+  "base_height_unit": "%",
   "base_width_px": 300,
   "pressed_height_percent": 49,
   "pressed_width_ratio": 2,

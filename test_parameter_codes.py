@@ -2,7 +2,7 @@ import random
 import unittest
 from dataclasses import replace
 
-from q_bounce_gui import CODE_FIELDS, CODE_STEPS, decode_settings, encode_settings, parse_settings
+from q_bounce_gui import CODE_FIELDS, CODE_STEPS, animation_plan, decode_settings, encode_settings, parse_settings
 
 
 class ParameterCodeTests(unittest.TestCase):
@@ -40,3 +40,17 @@ class ParameterCodeTests(unittest.TestCase):
         for code in ("", "00", "!", "z", "_Q_0", "x" * 129):
             with self.assertRaises(ValueError):
                 decode_settings(code)
+
+    def test_relaxed_height(self):
+        for height, unit, expected in [(100, "%", 200), (125.25, "%", 250), (145, "px", 145)]:
+            settings = replace(self.defaults, base_height=height, base_height_unit=unit)
+            self.assertEqual(decode_settings(encode_settings(settings)), settings)
+            size, frames = animation_plan((600, 400), settings)
+            self.assertEqual(size, (600, expected))
+            self.assertEqual(frames[0].height, expected)
+            self.assertEqual(min(frame.height for frame in frames), round(expected * 0.49))
+
+    def test_height_validation(self):
+        for height, unit in [(0, "%"), (10.5, "px"), (100, "倍")]:
+            with self.assertRaises(ValueError):
+                parse_settings(dict(CODE_FIELDS, base_height=height, base_height_unit=unit))
