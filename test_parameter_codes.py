@@ -1,8 +1,9 @@
 import random
 import unittest
 from dataclasses import replace
+from itertools import product
 
-from q_bounce_gui import CODE_FIELDS, CODE_STEPS, animation_plan, decode_settings, encode_settings, parse_settings
+from q_bounce_gui import CODE_FIELDS, CODE_STEPS, animation_plan, decode_settings, encode_settings, parse_settings, settings_text
 
 
 class ParameterCodeTests(unittest.TestCase):
@@ -54,3 +55,28 @@ class ParameterCodeTests(unittest.TestCase):
         for height, unit in [(0, "%"), (10.5, "px"), (100, "倍")]:
             with self.assertRaises(ValueError):
                 parse_settings(dict(CODE_FIELDS, base_height=height, base_height_unit=unit))
+
+    def test_all_shape_unit_combinations(self):
+        for bw, bh, pw, ph in product(("%", "px"), repeat=4):
+            with self.subTest(units=(bw, bh, pw, ph)):
+                values = dict(settings_text(self.defaults),
+                              base_width=50, base_width_unit=bw, base_height=75, base_height_unit=bh,
+                              pressed_width=60, pressed_width_unit=pw, pressed_height=80, pressed_height_unit=ph)
+                settings = parse_settings(values)
+                self.assertEqual(decode_settings(encode_settings(settings)), settings)
+                self.assertEqual(parse_settings(settings_text(settings)), settings)
+                width = 200 if bw == "%" else 50
+                height = round(width * 0.5 * 0.75) if bh == "%" else 75
+                target_w = round(width * 0.6) if pw == "%" else 60
+                target_h = round(height * 0.8) if ph == "%" else 80
+                canvas, frames = animation_plan((400, 200), settings)
+                self.assertEqual(canvas, (max(width, target_w), max(height, target_h)))
+                self.assertIn((width, height), [(f.width, f.height) for f in frames])
+                self.assertIn((target_w, target_h), [(f.width, f.height) for f in frames])
+
+    def test_pixel_dimensions_are_integers(self):
+        for key in ("base_width", "base_height", "pressed_width", "pressed_height"):
+            values = settings_text(self.defaults)
+            values.update({key: "15.5", key + "_unit": "px"})
+            with self.assertRaises(ValueError):
+                parse_settings(values)

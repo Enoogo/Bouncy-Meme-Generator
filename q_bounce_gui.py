@@ -6,6 +6,7 @@ import sysconfig
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from fractions import Fraction
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
@@ -39,6 +40,9 @@ class Settings:
     transition_frames: int
     base_height: float = 100
     base_height_unit: str = "%"
+    base_width_percent: float | None = None
+    pressed_height_px: int | None = None
+    pressed_width_px: int | None = None
 
 
 @dataclass(frozen=True)
@@ -53,9 +57,9 @@ class Field:
 
 SHAPE = (
     Field("base_height", "舒张结束的高度", 1, 4096, 1, "%"),
-    Field("base_width_px", "舒张结束的宽度", 16, 4096, 1, "px"),
-    Field("pressed_height_percent", "压缩结束的高度", 1, 100, 0.5, "%"),
-    Field("pressed_width_ratio", "压缩结束的宽度", 1, 8, 0.05, "倍"),
+    Field("base_width", "舒张结束的宽度", 1, 4096, 1, "%"),
+    Field("pressed_height", "压缩结束的高度", 1, 100, 0.5, "%"),
+    Field("pressed_width", "压缩结束的宽度", 1, 800, 5, "%"),
 )
 TIMING = (
     Field("press_ms", "下压时长", MIN_FRAME_MS, 10000, 10, "ms"),
@@ -69,24 +73,65 @@ EASING = (
     Field("transition_frames", "每段最多过渡帧", 1, 120, 1, "帧"),
 )
 GROUPS = (("形变", SHAPE), ("节奏", TIMING), ("缓冲和流畅度", EASING))
-INTEGER_FIELDS = {"base_width_px", "transition_frames", *(field.key for field in TIMING)}
+INTEGER_FIELDS = {"transition_frames", *(field.key for field in TIMING)}
+
+# Normal-unit slots and their defaults are part of the original share-code format.
+DIMENSION_SLOTS = (
+    ("base_width", "base_width_px", "base_width_percent", "px", 300),
+    ("pressed_height", "pressed_height_percent", "pressed_height_px", "%", 49),
+    ("pressed_width", "pressed_width_ratio", "pressed_width_px", "%", 2),
+)
+
+
+def editor_values(values):
+    """Expand stored dimensions (including older configs) into four value/unit pairs."""
+    result = dict(values)
+    for key, normal, alternate, unit, _ in DIMENSION_SLOTS:
+        if key in values:
+            continue
+        if values.get(alternate) is not None:
+            result[key] = values[alternate]
+            result[key + "_unit"] = "%" if unit == "px" else "px"
+        else:
+            value = values.get(normal)
+            if normal == "pressed_width_ratio" and value is not None:
+                # Shifting the decimal point preserves the displayed digits of old ratios.
+                value = Decimal(str(float(value))).scaleb(2)
+            result[key] = value
+            result[key + "_unit"] = unit
+        result.pop(normal, None)
+        result.pop(alternate, None)
+    return result
+
+
+def field_limits(field, unit):
+    if field in SHAPE and unit == "px":
+        return 1, 4096, 1
+    return field.minimum, field.maximum, field.step
 
 
 def parse_settings(values):
-    unit = values.get("base_height_unit", "%")
-    if unit not in ("%", "px"):
-        raise ValueError("舒张结束的高度请选择 % 或 px。")
-    parsed = {"base_height_unit": unit}
+    try:
+        values = editor_values(values)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("压缩结束的宽度需要填写数字。") from None
+    parsed = {}
     for _, group in GROUPS:
         for field in group:
             value = values.get(field.key, 100 if field.key == "base_height" else "")
+            unit = values.get(field.key + "_unit", field.unit)
+            if field in SHAPE:
+                if unit not in ("%", "px"):
+                    raise ValueError(f"{field.label}请选择 % 或 px。")
+                parsed[field.key + "_unit"] = unit
+            minimum, maximum, _ = field_limits(field, unit)
             try:
                 number = float(value)
             except (TypeError, ValueError):
                 raise ValueError(f"{field.label}需要填写数字。") from None
-            if not field.minimum <= number <= field.maximum:
-                raise ValueError(f"{field.label}的范围是 {field.minimum:g}–{field.maximum:g}。")
-            if field.key in INTEGER_FIELDS or (field.key == "base_height" and unit == "px"):
+            if not minimum <= number <= maximum:
+                raise ValueError(f"{field.label}的范围是 {minimum:g}–{maximum:g} {unit}。")
+            if field.key in INTEGER_FIELDS or unit == "px":
                 if not number.is_integer():
                     raise ValueError(f"{field.label}需要填写整数。")
                 number = int(number)
@@ -95,6 +140,17 @@ def parse_settings(values):
             parsed[field.key] = number
     if parsed["ease_start_percent"] + parsed["ease_end_percent"] > 100:
         raise ValueError("起步和到位的缓冲距离相加最多为 100%。")
+    # Keep the original wire values for the default units. Each alternate dimension
+    # has its own optional slot, so old short codes still encode identical settings.
+    for key, normal, alternate, normal_unit, baseline in DIMENSION_SLOTS:
+        number = parsed.pop(key)
+        if parsed.pop(key + "_unit") != normal_unit:
+            parsed[normal] = baseline
+            parsed[alternate] = number
+        elif normal == "pressed_width_ratio":
+            parsed[normal] = float(Decimal(str(values[key])).scaleb(-2))
+        else:
+            parsed[normal] = number
     return Settings(**parsed)
 
 
@@ -103,8 +159,9 @@ CODE_FIELDS = (("base_width_px", 300), ("pressed_height_percent", 49), ("pressed
                ("press_ms", 60), ("release_ms", 90), ("top_hold_ms", 160), ("bottom_hold_ms", 170),
                ("ease_start_percent", 10), ("ease_end_percent", 14), ("transition_frames", 3))
 CODE_STEPS = tuple(map(Fraction, ("1", "0.5", "0.05", "10", "10", "10", "10", "1", "1", "1")))
-EXTENDED_FIELDS = CODE_FIELDS + (("base_height", 100), ("base_height_unit", 0))
-EXTENDED_STEPS = CODE_STEPS + (1, 1)
+EXTENDED_FIELDS = CODE_FIELDS + (("base_height", 100), ("base_height_unit", 0),
+                                 ("base_width_percent", 0), ("pressed_height_px", 0), ("pressed_width_px", 0))
+EXTENDED_STEPS = CODE_STEPS + (1,) * 5
 ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
@@ -150,6 +207,8 @@ def encode_settings(settings):
     small = [0] * len(EXTENDED_FIELDS)
     for i, (key, baseline) in enumerate(EXTENDED_FIELDS):
         value = int(settings.base_height_unit == "px") if key == "base_height_unit" else getattr(settings, key)
+        if value is None:
+            continue
         delta = Fraction(str(value)) - baseline
         if not delta:
             continue
@@ -266,7 +325,12 @@ def write_atomic(path, write):
 
 
 def save_settings(settings, path=CONFIG_PATH):
-    content = json.dumps(asdict(settings), ensure_ascii=False, indent=2) + "\n"
+    values = editor_values(asdict(settings))
+    width = values["pressed_width"]
+    if isinstance(width, Decimal):
+        # Preserve every digit even for an imported ratio with unusually high precision.
+        values["pressed_width"] = float(width) if Decimal(str(float(width))) == width else str(width)
+    content = json.dumps(values, ensure_ascii=False, indent=2) + "\n"
     write_atomic(path, lambda temporary: temporary.write_text(content, encoding="utf-8"))
 
 
@@ -292,12 +356,14 @@ class Frame:
 def animation_plan(source_size, settings):
     source_width, source_height = source_size
     base_width = settings.base_width_px
+    if settings.base_width_percent is not None:
+        base_width = max(1, round(source_width * settings.base_width_percent / 100))
     height = settings.base_height
     if settings.base_height_unit == "%":
         height = source_height * base_width / source_width * (height / 100)
     base_height = max(1, round(height))
-    wide_width = round(base_width * settings.pressed_width_ratio)
-    low_height = max(1, round(base_height * settings.pressed_height_percent / 100))
+    wide_width = settings.pressed_width_px or max(1, round(base_width * settings.pressed_width_ratio))
+    low_height = settings.pressed_height_px or max(1, round(base_height * settings.pressed_height_percent / 100))
     start_distance = settings.ease_start_percent / 100
     end_distance = settings.ease_end_percent / 100
     frames = []
@@ -321,7 +387,7 @@ def animation_plan(source_size, settings):
             start_ms = round(index * duration_ms / (10 * count)) * 10
             end_ms = round((index + 1) * duration_ms / (10 * count)) * 10
             frames.append(Frame(width, height, end_ms - start_ms))
-    return (wide_width, base_height), frames
+    return (max(base_width, wide_width), max(base_height, low_height)), frames
 
 
 def load_image(path):
@@ -476,8 +542,13 @@ def show_error(title, message, parent):
 
 
 def settings_text(settings):
-    return {key: str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
-            for key, value in asdict(settings).items()}
+    values = editor_values(asdict(settings))
+    result = {}
+    for key, value in values.items():
+        if isinstance(value, (float, Decimal)) and value == int(value):
+            value = int(value)
+        result[key] = str(value)
+    return result
 
 
 def export_batch(jobs, directory):
@@ -620,12 +691,19 @@ class BounceApp:
                     increment=field.step, textvariable=variable, width=9,
                 )
                 control.grid(row=row, column=1, padx=(12, 0), pady=2)
-                if field.key == "base_height":
-                    unit = tk.StringVar(value=settings.base_height_unit)
-                    self.variables["base_height_unit"] = unit
+                if field in SHAPE:
+                    unit_key = field.key + "_unit"
+                    unit = tk.StringVar(value=initial_values[unit_key])
+                    self.variables[unit_key] = unit
                     unit_control = ttk.Combobox(group, textvariable=unit, values=("%", "px"),
                                                 width=3, state="readonly", font=unit_font, style="Unit.TCombobox")
-                    unit.trace_add("write", self.parameters_changed)
+                    def update_unit(*_, field=field, unit=unit, control=control):
+                        minimum, maximum, step = field_limits(field, unit.get())
+                        control.configure(from_=minimum, to=maximum, increment=step)
+                        self.parameters_changed()
+
+                    unit.trace_add("write", update_unit)
+                    update_unit()
                 else:
                     unit_control = SelectableLabel(group, text=field.unit, style="Unit.TLabel", width=5)
                 unit_control.grid(row=row, column=2, sticky="w", padx=(5, 0))
